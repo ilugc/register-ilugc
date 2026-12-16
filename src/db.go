@@ -3,6 +3,7 @@ package register
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/csv"
 	"encoding/hex"
 	"errors"
@@ -71,39 +72,65 @@ func (self *Db) ParticipantChksum(participant *Participant) (string, error) {
 	return chksum, nil
 }
 
-func (self *Db) ParticipantWrite(participant *Participant) error {
+func GenerateSecret() (string, error) {
+	secretbytes := make([]byte, 16)
+	if _, err := rand.Read(secretbytes); err != nil {
+		G.logger.Println(err)
+		return "", err
+	}
+	return hex.EncodeToString(secretbytes), nil
+}
+
+func (self *Db) ParticipantWrite(participant *Participant, openedtime int64) (string, string, bool, error) {
 	chksum, err := self.ParticipantChksum(participant)
 	if err != nil {
 		G.logger.Println(err)
-		return err
+		return "", "", false, err
 	}
 
 	ctx := context.Background()
-	records := gorm.G[MParticipant](self.Db).Where("chksum = ?", chksum)
+	records := gorm.G[MParticipant](self.Db).Where("chksum = ? and registered_time_micro >= ? and secret <> ?", chksum, openedtime, "")
 	count, err := records.Count(ctx, "")
 	if err != nil {
 		G.logger.Println(err)
-		return err
+		return "", "", false, err
 	}
 	if count > 0 {
+		existing, err := gorm.G[MParticipant](self.Db).Where("chksum = ? and registered_time_micro >= ? and secret <> ?", chksum, openedtime, "").First(ctx)
+		if err != nil {
+			G.logger.Println(err)
+			return "", "", false, err
+		}
+		participant.Secret = existing.Secret
+
 		affectedrows, err := records.Updates(ctx, MParticipant{Chksum: chksum, Participant: *participant})
 		if err != nil {
 			G.logger.Println(err)
-			return err
+			return "", "", false, err
 		}
 		if int(count) != affectedrows {
 			err := errors.New(fmt.Sprint("count(", count, ") is not equal to affected rows(", affectedrows, ")"))
 			G.logger.Println(err)
-			return err
+			return "", "", false, err
 		}
-		return nil
+		// The update path preserves the secret server-side (so the
+		// participant's existing URL and QR keep working) but never
+		// returns it: anyone who can reproduce the name+email+mobile
+		// triple must not be handed the victim's capability.
+		return chksum, "", false, nil
 	}
 
+	secret, err := GenerateSecret()
+	if err != nil {
+		G.logger.Println(err)
+		return "", "", false, err
+	}
+	participant.Secret = secret
 	if err := gorm.G[MParticipant](self.Db).Create(ctx, &MParticipant{Chksum: chksum, Participant: *participant}); err != nil {
 		G.logger.Println(err)
-		return err
+		return "", "", false, err
 	}
-	return nil
+	return chksum, secret, true, nil
 }
 
 func (self *Db) ParticipantRead(chksum string, openedtime int64) (*Participant, error) {
@@ -114,7 +141,7 @@ func (self *Db) ParticipantRead(chksum string, openedtime int64) (*Participant, 
 	}
 
 	ctx := context.Background()
-	mparticipant, err := gorm.G[MParticipant](self.Db).Where("chksum = ? and registered_time_micro >= ?", chksum, openedtime).First(ctx)
+	mparticipant, err := gorm.G[MParticipant](self.Db).Where("chksum = ? and registered_time_micro >= ? and secret <> ?", chksum, openedtime, "").First(ctx)
 	if err != nil {
 		G.logger.Println(err)
 		return nil, err
@@ -122,16 +149,21 @@ func (self *Db) ParticipantRead(chksum string, openedtime int64) (*Participant, 
 	return &mparticipant.Participant, nil
 }
 
-func (self *Db) ParticipantDelete(chksum string) error {
-	if len(chksum) <= 0 {
-		err := errors.New("Empty chksum")
+func (self *Db) ParticipantDelete(chksum string, secret string) error {
+	if len(chksum) <= 0 || len(secret) <= 0 {
+		err := errors.New("Invalid secret")
 		G.logger.Println(err)
 		return err
 	}
 
 	ctx := context.Background()
-	_, err := gorm.G[MParticipant](self.Db).Where("chksum = ?", chksum).Delete(ctx)
+	affectedrows, err := gorm.G[MParticipant](self.Db).Where("chksum = ? and secret = ?", chksum, secret).Delete(ctx)
 	if err != nil {
+		G.logger.Println(err)
+		return err
+	}
+	if affectedrows != 1 {
+		err := errors.New("Invalid secret")
 		G.logger.Println(err)
 		return err
 	}
@@ -169,9 +201,10 @@ func (self *Db) ParticipantCsv(fromtime int64, ignorelist []string) ([]byte, err
 	csvbuffer := bytes.NewBuffer(nil)
 	csvwriter := csv.NewWriter(csvbuffer)
 	headers := []string{}
+	csvignore := append(append([]string{}, ignorelist...), "Secret")
 	for index, mparticipant := range mparticipants {
 		participant := &mparticipant.Participant
-		participantmap := StructToMap(participant, ignorelist)
+		participantmap := StructToMap(participant, csvignore)
 		if len(headers) <= 0 {
 			for header, _ := range participantmap {
 				headers = append(headers, header)
@@ -180,7 +213,7 @@ func (self *Db) ParticipantCsv(fromtime int64, ignorelist []string) ([]byte, err
 			csvheaders := append(append([]string{}, "S.No"), headers...)
 			csvwriter.Write(csvheaders)
 		}
-		values := []string{strconv.FormatUint(uint64(index + 1), 10)}
+		values := []string{strconv.FormatUint(uint64(index+1), 10)}
 		for _, header := range headers {
 			values = append(values, participantmap[header])
 		}

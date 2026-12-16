@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/gob"
 	"encoding/hex"
@@ -23,16 +24,16 @@ import (
 )
 
 type AuthToken struct {
-	Now time.Time
-	Rand string
+	Now      time.Time
+	Rand     string
 	FromTime string
 }
 
 type Register struct {
-	Config *Config
-	Server *http.Server
-	Db *Db
-	Qr *Qr
+	Config    *Config
+	Server    *http.Server
+	Db        *Db
+	Qr        *Qr
 	AuthToken map[string]*AuthToken
 }
 
@@ -90,14 +91,16 @@ func (self *Register) Close() {
 }
 
 type ClosedReason int
+
 const (
 	Open ClosedReason = iota
 	Closed
 	MaxReached
 )
+
 var ClosedReasonStrings = map[ClosedReason]string{
-	Open: "Open",
-	Closed: "Registration Closed",
+	Open:       "Open",
+	Closed:     "Registration Closed",
 	MaxReached: "Maximum participants reached. Wait for someone to unregister",
 }
 
@@ -203,15 +206,26 @@ func (self *Register) GenAuthToken(fromtime string) (string, error) {
 	return hashstr, nil
 }
 
+func (self *Register) CheckSecret(participant *Participant, secret string) error {
+	if len(participant.Secret) == 0 ||
+		len(secret) != len(participant.Secret) ||
+		subtle.ConstantTimeCompare([]byte(participant.Secret), []byte(secret)) != 1 {
+		err := errors.New("Invalid secret")
+		G.logger.Println(err)
+		return err
+	}
+	return nil
+}
+
 func (self *Register) Run() error {
 	defer self.Close()
 
 	http.HandleFunc("/{$}", func(response http.ResponseWriter, request *http.Request) {
-		tmpl := template.Must(template.ParseFiles(self.Config.Static + "/index.tmpl",
-			self.Config.Static + "/sourcecode.tmpl",
-			self.Config.Static + "/head.tmpl"))
+		tmpl := template.Must(template.ParseFiles(self.Config.Static+"/index.tmpl",
+			self.Config.Static+"/sourcecode.tmpl",
+			self.Config.Static+"/head.tmpl"))
 		type IndexResp struct {
-			IsClosed bool
+			IsClosed           bool
 			ClosedReasonString string
 		}
 		closedreason, err := self.IsClosed()
@@ -237,7 +251,7 @@ func (self *Register) Run() error {
 		}
 
 		closedreason, err := self.IsClosed()
-		if err != nil  {
+		if err != nil {
 			G.logger.Println(err)
 			http.Error(response, err.Error(), http.StatusBadRequest)
 			return
@@ -265,38 +279,30 @@ func (self *Register) Run() error {
 		now := time.Now().UTC()
 		participant := &Participant{
 			RegisteredTimeMicro: now.UnixMicro(),
-			RegisteredTime: now.Format(time.RFC3339),
-			Name: body["name"].(string),
-			Email: body["email"].(string),
-			Mobile: body["mobile"].(string),
-			Org: body["org"].(string),
-			Place: body["place"].(string),
-			QrCode: nil,
+			RegisteredTime:      now.Format(time.RFC3339),
+			Name:                body["name"].(string),
+			Email:               body["email"].(string),
+			Mobile:              body["mobile"].(string),
+			Org:                 body["org"].(string),
+			Place:               body["place"].(string),
+			QrCode:              nil,
 		}
 
-		chksum, err := self.Db.ParticipantChksum(participant)
+		chksum, secret, created, err := self.Db.ParticipantWrite(participant, self.Config.OpenedTimeMicro)
 		if err != nil {
 			G.logger.Println(err)
 			http.Error(response, err.Error(), http.StatusBadRequest)
 			return
 		}
-		qrbuffer, err := self.Qr.Gen(self.Config.Domain + "/participant/" + chksum)
-		if err != nil {
-			G.logger.Println(err)
-			http.Error(response, err.Error(), http.StatusBadRequest)
-			return
-		}
-		participant.QrCode = qrbuffer.Bytes()
-		if err := self.Db.ParticipantWrite(participant); err != nil {
-			G.logger.Println(err)
-			http.Error(response, err.Error(), http.StatusBadRequest)
-			return
+		if !created {
+			secret = ""
 		}
 
 		type RegisterResp struct {
 			Chksum string `json:"chksum"`
+			Secret string `json:"secret"`
 		}
-		respbody, err := json.Marshal(&RegisterResp{Chksum: chksum})
+		respbody, err := json.Marshal(&RegisterResp{Chksum: chksum, Secret: secret})
 		if err != nil {
 			G.logger.Println(err)
 			http.Error(response, err.Error(), http.StatusBadRequest)
@@ -306,30 +312,35 @@ func (self *Register) Run() error {
 		response.Write(respbody)
 	})
 
-	http.HandleFunc("/participant/{chksum}/", func(response http.ResponseWriter, request *http.Request) {
+	http.HandleFunc("/participant/{chksum}/{secret}/", func(response http.ResponseWriter, request *http.Request) {
 		chksum := request.PathValue("chksum")
+		secret := request.PathValue("secret")
 		participant, err := self.Db.ParticipantRead(chksum, self.Config.OpenedTimeMicro)
 		if err != nil {
 			G.logger.Println(err)
-			http.Error(response, err.Error(), http.StatusBadRequest)
+			http.NotFound(response, request)
+			return
+		}
+		if err := self.CheckSecret(participant, secret); err != nil {
+			G.logger.Println(err)
+			http.NotFound(response, request)
 			return
 		}
 
-
-		participantmap := StructToMap(participant, []string{"RegisteredTimeMicro"})
+		participantmap := StructToMap(participant, []string{"RegisteredTimeMicro", "Secret"})
 		type ParticipantResp struct {
 			ParticipantMap map[string]string
 			ParticipantUrl string
-			QrCodeUrl string
-			UnregisterUrl string
+			QrCodeUrl      string
+			UnregisterUrl  string
 		}
 		participantresp := &ParticipantResp{ParticipantMap: participantmap,
-			ParticipantUrl: "/participant/" + chksum,
-			QrCodeUrl: "/qr/" + chksum,
-			UnregisterUrl: "/delete/" + chksum}
-		tmpl := template.Must(template.ParseFiles(self.Config.Static + "/participant.tmpl",
-			self.Config.Static + "/sourcecode.tmpl",
-			self.Config.Static + "/head.tmpl"))
+			ParticipantUrl: "/participant/" + chksum + "/" + secret,
+			QrCodeUrl:      "/qr/" + chksum + "/" + secret,
+			UnregisterUrl:  "/delete/" + chksum + "/" + secret}
+		tmpl := template.Must(template.ParseFiles(self.Config.Static+"/participant.tmpl",
+			self.Config.Static+"/sourcecode.tmpl",
+			self.Config.Static+"/head.tmpl"))
 		if err := tmpl.Execute(response, participantresp); err != nil {
 			G.logger.Println(err)
 			http.Error(response, err.Error(), http.StatusBadRequest)
@@ -337,17 +348,18 @@ func (self *Register) Run() error {
 		}
 	})
 
-	http.HandleFunc("/delete/{chksum}/", func(response http.ResponseWriter, request *http.Request) {
+	http.HandleFunc("/delete/{chksum}/{secret}/", func(response http.ResponseWriter, request *http.Request) {
 		chksum := request.PathValue("chksum")
-		err := self.Db.ParticipantDelete(chksum)
+		secret := request.PathValue("secret")
+		err := self.Db.ParticipantDelete(chksum, secret)
 		if err != nil {
 			G.logger.Println(err)
-			http.Error(response, err.Error(), http.StatusBadRequest)
+			http.NotFound(response, request)
 			return
 		}
-		tmpl := template.Must(template.ParseFiles(self.Config.Static + "/unregister.tmpl",
-			self.Config.Static + "/sourcecode.tmpl",
-			self.Config.Static + "/head.tmpl"))
+		tmpl := template.Must(template.ParseFiles(self.Config.Static+"/unregister.tmpl",
+			self.Config.Static+"/sourcecode.tmpl",
+			self.Config.Static+"/head.tmpl"))
 		if err := tmpl.Execute(response, nil); err != nil {
 			G.logger.Println(err)
 			http.Error(response, err.Error(), http.StatusBadRequest)
@@ -355,16 +367,28 @@ func (self *Register) Run() error {
 		}
 	})
 
-	http.HandleFunc("/qr/{chksum}/", func(response http.ResponseWriter, request *http.Request) {
+	http.HandleFunc("/qr/{chksum}/{secret}/", func(response http.ResponseWriter, request *http.Request) {
 		chksum := request.PathValue("chksum")
+		secret := request.PathValue("secret")
 		participant, err := self.Db.ParticipantRead(chksum, self.Config.OpenedTimeMicro)
+		if err != nil {
+			G.logger.Println(err)
+			http.NotFound(response, request)
+			return
+		}
+		if err := self.CheckSecret(participant, secret); err != nil {
+			G.logger.Println(err)
+			http.NotFound(response, request)
+			return
+		}
+		qrbuffer, err := self.Qr.Gen(self.Config.Domain + "/participant/" + chksum + "/" + secret)
 		if err != nil {
 			G.logger.Println(err)
 			http.Error(response, err.Error(), http.StatusBadRequest)
 			return
 		}
 		response.Header().Set("Content-Type", "image/png")
-		response.Write(participant.QrCode)
+		response.Write(qrbuffer.Bytes())
 	})
 
 	http.HandleFunc("/config/", func(response http.ResponseWriter, request *http.Request) {
@@ -383,10 +407,10 @@ func (self *Register) Run() error {
 				return
 			}
 			configmap["DefaultMax"] += " (" + strconv.FormatInt(count, 10) + ")"
-			tmpl := template.Must(template.ParseFiles(self.Config.Static + "/config.tmpl",
-				self.Config.Static + "/admin.tmpl",
-				self.Config.Static + "/sourcecode.tmpl",
-				self.Config.Static + "/head.tmpl"))
+			tmpl := template.Must(template.ParseFiles(self.Config.Static+"/config.tmpl",
+				self.Config.Static+"/admin.tmpl",
+				self.Config.Static+"/sourcecode.tmpl",
+				self.Config.Static+"/head.tmpl"))
 			if err := tmpl.Execute(response, configmap); err != nil {
 				G.logger.Println(err)
 				http.Error(response, err.Error(), http.StatusBadRequest)
@@ -411,7 +435,7 @@ func (self *Register) Run() error {
 			http.Error(response, err.Error(), http.StatusBadRequest)
 			return
 		}
-		
+
 		stopRegOrig := self.Config.StopRegistration
 		StructSetFromMap(self.Config, body, []string{})
 		if stopRegOrig != self.Config.StopRegistration {
@@ -436,10 +460,10 @@ func (self *Register) Run() error {
 			path := strings.SplitN(request.URL.Path, "/", 4)
 			hashdata := path[2]
 			if len(hashdata) <= 0 {
-				tmpl := template.Must(template.ParseFiles(self.Config.Static + "/csv.tmpl",
-					self.Config.Static + "/admin.tmpl",
-					self.Config.Static + "/sourcecode.tmpl",
-					self.Config.Static + "/head.tmpl"))
+				tmpl := template.Must(template.ParseFiles(self.Config.Static+"/csv.tmpl",
+					self.Config.Static+"/admin.tmpl",
+					self.Config.Static+"/sourcecode.tmpl",
+					self.Config.Static+"/head.tmpl"))
 				if err := tmpl.Execute(response, time.Now().UTC().Format(time.RFC3339)); err != nil {
 					G.logger.Println(err)
 					http.Error(response, err.Error(), http.StatusBadRequest)
@@ -470,10 +494,10 @@ func (self *Register) Run() error {
 					http.Error(response, err.Error(), http.StatusBadRequest)
 					return
 				}
-				fromtimemicro = fromtime.UnixMicro();
+				fromtimemicro = fromtime.UnixMicro()
 			}
 
-			data, err := self.Db.ParticipantCsv(fromtimemicro, []string{"RegisteredTimeMicro"})
+			data, err := self.Db.ParticipantCsv(fromtimemicro, []string{"RegisteredTimeMicro", "Secret"})
 			if err != nil {
 				G.logger.Println(err)
 				http.Error(response, err.Error(), http.StatusBadRequest)
@@ -539,8 +563,8 @@ func (self *Register) Run() error {
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-	G.logger.Println("Received Sinal", <-sig);
-	ctx, cancel := context.WithTimeout(context.Background(), 5 * time.Second)
+	G.logger.Println("Received Sinal", <-sig)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := self.Server.Shutdown(ctx); err != nil {
 		G.logger.Println(err)
