@@ -206,10 +206,10 @@ func (self *Register) GenAuthToken(fromtime string) (string, error) {
 	return hashstr, nil
 }
 
-func (self *Register) CheckSecret(participant *Participant, secret string) error {
-	if len(participant.Secret) == 0 ||
-		len(secret) != len(participant.Secret) ||
-		subtle.ConstantTimeCompare([]byte(participant.Secret), []byte(secret)) != 1 {
+func (self *Register) CheckSecret(storedSecret string, secret string) error {
+	if len(storedSecret) == 0 ||
+		len(secret) != len(storedSecret) ||
+		subtle.ConstantTimeCompare([]byte(storedSecret), []byte(secret)) != 1 {
 		err := errors.New("Invalid secret")
 		G.logger.Println(err)
 		return err
@@ -315,19 +315,19 @@ func (self *Register) Run() error {
 	http.HandleFunc("/participant/{chksum}/{secret}/", func(response http.ResponseWriter, request *http.Request) {
 		chksum := request.PathValue("chksum")
 		secret := request.PathValue("secret")
-		participant, err := self.Db.ParticipantRead(chksum, self.Config.OpenedTimeMicro)
+		record, err := self.Db.ParticipantRead(chksum, self.Config.OpenedTimeMicro)
 		if err != nil {
 			G.logger.Println(err)
 			http.NotFound(response, request)
 			return
 		}
-		if err := self.CheckSecret(participant, secret); err != nil {
+		if err := self.CheckSecret(record.Secret, secret); err != nil {
 			G.logger.Println(err)
 			http.NotFound(response, request)
 			return
 		}
 
-		participantmap := StructToMap(participant, []string{"RegisteredTimeMicro", "Secret"})
+		participantmap := StructToMap(&record.Participant, []string{"RegisteredTimeMicro"})
 		type ParticipantResp struct {
 			ParticipantMap map[string]string
 			ParticipantUrl string
@@ -370,13 +370,13 @@ func (self *Register) Run() error {
 	http.HandleFunc("/qr/{chksum}/{secret}/", func(response http.ResponseWriter, request *http.Request) {
 		chksum := request.PathValue("chksum")
 		secret := request.PathValue("secret")
-		participant, err := self.Db.ParticipantRead(chksum, self.Config.OpenedTimeMicro)
+		record, err := self.Db.ParticipantRead(chksum, self.Config.OpenedTimeMicro)
 		if err != nil {
 			G.logger.Println(err)
 			http.NotFound(response, request)
 			return
 		}
-		if err := self.CheckSecret(participant, secret); err != nil {
+		if err := self.CheckSecret(record.Secret, secret); err != nil {
 			G.logger.Println(err)
 			http.NotFound(response, request)
 			return
@@ -497,7 +497,7 @@ func (self *Register) Run() error {
 				fromtimemicro = fromtime.UnixMicro()
 			}
 
-			data, err := self.Db.ParticipantCsv(fromtimemicro, []string{"RegisteredTimeMicro", "Secret"})
+			data, err := self.Db.ParticipantCsv(fromtimemicro, []string{"RegisteredTimeMicro"})
 			if err != nil {
 				G.logger.Println(err)
 				http.Error(response, err.Error(), http.StatusBadRequest)

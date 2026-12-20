@@ -24,7 +24,6 @@ type Participant struct {
 	Org                 string `json:"org"`
 	Place               string `json:"place"`
 	QrCode              []byte `json:"qrcode"`
-	Secret              string `json:"-"`
 }
 
 type ConfigDetails struct {

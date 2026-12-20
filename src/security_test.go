@@ -123,7 +123,7 @@ func TestCheckSecretRejectsEmptyAndWrongSecrets(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := reg.CheckSecret(&Participant{Secret: tc.stored}, tc.presented)
+			err := reg.CheckSecret(tc.stored, tc.presented)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
 			}

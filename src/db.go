@@ -23,6 +23,7 @@ type Db struct {
 type MParticipant struct {
 	gorm.Model
 	Chksum string
+	Secret string `json:"-"`
 	Participant
 }
 
@@ -101,9 +102,7 @@ func (self *Db) ParticipantWrite(participant *Participant, openedtime int64) (st
 			G.logger.Println(err)
 			return "", "", false, err
 		}
-		participant.Secret = existing.Secret
-
-		affectedrows, err := records.Updates(ctx, MParticipant{Chksum: chksum, Participant: *participant})
+		affectedrows, err := records.Updates(ctx, MParticipant{Chksum: chksum, Secret: existing.Secret, Participant: *participant})
 		if err != nil {
 			G.logger.Println(err)
 			return "", "", false, err
@@ -125,15 +124,14 @@ func (self *Db) ParticipantWrite(participant *Participant, openedtime int64) (st
 		G.logger.Println(err)
 		return "", "", false, err
 	}
-	participant.Secret = secret
-	if err := gorm.G[MParticipant](self.Db).Create(ctx, &MParticipant{Chksum: chksum, Participant: *participant}); err != nil {
+	if err := gorm.G[MParticipant](self.Db).Create(ctx, &MParticipant{Chksum: chksum, Secret: secret, Participant: *participant}); err != nil {
 		G.logger.Println(err)
 		return "", "", false, err
 	}
 	return chksum, secret, true, nil
 }
 
-func (self *Db) ParticipantRead(chksum string, openedtime int64) (*Participant, error) {
+func (self *Db) ParticipantRead(chksum string, openedtime int64) (*MParticipant, error) {
 	if len(chksum) <= 0 {
 		err := errors.New("Empty chksum")
 		G.logger.Println(err)
@@ -146,7 +144,7 @@ func (self *Db) ParticipantRead(chksum string, openedtime int64) (*Participant, 
 		G.logger.Println(err)
 		return nil, err
 	}
-	return &mparticipant.Participant, nil
+	return &mparticipant, nil
 }
 
 func (self *Db) ParticipantDelete(chksum string, secret string) error {
@@ -201,10 +199,9 @@ func (self *Db) ParticipantCsv(fromtime int64, ignorelist []string) ([]byte, err
 	csvbuffer := bytes.NewBuffer(nil)
 	csvwriter := csv.NewWriter(csvbuffer)
 	headers := []string{}
-	csvignore := append(append([]string{}, ignorelist...), "Secret")
 	for index, mparticipant := range mparticipants {
 		participant := &mparticipant.Participant
-		participantmap := StructToMap(participant, csvignore)
+		participantmap := StructToMap(participant, ignorelist)
 		if len(headers) <= 0 {
 			for header, _ := range participantmap {
 				headers = append(headers, header)
