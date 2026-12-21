@@ -3,6 +3,7 @@ package register
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/csv"
 	"encoding/hex"
 	"errors"
@@ -22,6 +23,7 @@ type Db struct {
 type MParticipant struct {
 	gorm.Model
 	Chksum string
+	Secret string `json:"-"`
 	Participant
 }
 
@@ -71,11 +73,26 @@ func (self *Db) ParticipantChksum(participant *Participant) (string, error) {
 	return chksum, nil
 }
 
-func (self *Db) ParticipantWrite(participant *Participant) error {
+func GenerateSecret() (string, error) {
+	secretbytes := make([]byte, 16)
+	if _, err := rand.Read(secretbytes); err != nil {
+		G.logger.Println(err)
+		return "", err
+	}
+	return hex.EncodeToString(secretbytes), nil
+}
+
+func (self *Db) ParticipantWrite(participant *Participant) (string, error) {
 	chksum, err := self.ParticipantChksum(participant)
 	if err != nil {
 		G.logger.Println(err)
-		return err
+		return "", err
+	}
+
+	token, err := GenerateSecret()
+	if err != nil {
+		G.logger.Println(err)
+		return "", err
 	}
 
 	ctx := context.Background()
@@ -83,38 +100,49 @@ func (self *Db) ParticipantWrite(participant *Participant) error {
 	count, err := records.Count(ctx, "")
 	if err != nil {
 		G.logger.Println(err)
-		return err
+		return "", err
 	}
+
 	if count > 0 {
-		affectedrows, err := records.Updates(ctx, MParticipant{Chksum: chksum, Participant: *participant})
+		affectedrows, err := records.
+			Select("*").
+			Omit("id", "created_at", "deleted_at").
+			Updates(ctx, MParticipant{
+				Chksum:      chksum,
+				Secret:      token,
+				Participant: *participant,
+			})
 		if err != nil {
 			G.logger.Println(err)
-			return err
+			return "", err
 		}
 		if int(count) != affectedrows {
-			err := errors.New(fmt.Sprint("count(", count, ") is not equal to affected rows(", affectedrows, ")"))
+			err := fmt.Errorf("count(%d) is not equal to affected rows(%d)", count, affectedrows)
 			G.logger.Println(err)
-			return err
+			return "", err
 		}
-		return nil
+		return token, nil
 	}
 
-	if err := gorm.G[MParticipant](self.Db).Create(ctx, &MParticipant{Chksum: chksum, Participant: *participant}); err != nil {
+	if err := gorm.G[MParticipant](self.Db).Create(
+		ctx,
+		&MParticipant{Chksum: chksum, Secret: token, Participant: *participant},
+	); err != nil {
 		G.logger.Println(err)
-		return err
+		return "", err
 	}
-	return nil
+	return token, nil
 }
 
-func (self *Db) ParticipantRead(chksum string, openedtime int64) (*Participant, error) {
-	if len(chksum) <= 0 {
-		err := errors.New("Empty chksum")
+func (self *Db) ParticipantRead(token string, openedtime int64) (*Participant, error) {
+	if len(token) <= 0 {
+		err := errors.New("Empty token")
 		G.logger.Println(err)
 		return nil, err
 	}
 
 	ctx := context.Background()
-	mparticipant, err := gorm.G[MParticipant](self.Db).Where("chksum = ? and registered_time_micro >= ?", chksum, openedtime).First(ctx)
+	mparticipant, err := gorm.G[MParticipant](self.Db).Where("secret = ? and registered_time_micro >= ?", token, openedtime).First(ctx)
 	if err != nil {
 		G.logger.Println(err)
 		return nil, err
@@ -122,16 +150,21 @@ func (self *Db) ParticipantRead(chksum string, openedtime int64) (*Participant, 
 	return &mparticipant.Participant, nil
 }
 
-func (self *Db) ParticipantDelete(chksum string) error {
-	if len(chksum) <= 0 {
-		err := errors.New("Empty chksum")
+func (self *Db) ParticipantDelete(token string) error {
+	if len(token) <= 0 {
+		err := errors.New("Empty token")
 		G.logger.Println(err)
 		return err
 	}
 
 	ctx := context.Background()
-	_, err := gorm.G[MParticipant](self.Db).Where("chksum = ?", chksum).Delete(ctx)
+	affectedrows, err := gorm.G[MParticipant](self.Db).Where("secret = ?", token).Delete(ctx)
 	if err != nil {
+		G.logger.Println(err)
+		return err
+	}
+	if affectedrows != 1 {
+		err := errors.New("Invalid token")
 		G.logger.Println(err)
 		return err
 	}
@@ -180,7 +213,7 @@ func (self *Db) ParticipantCsv(fromtime int64, ignorelist []string) ([]byte, err
 			csvheaders := append(append([]string{}, "S.No"), headers...)
 			csvwriter.Write(csvheaders)
 		}
-		values := []string{strconv.FormatUint(uint64(index + 1), 10)}
+		values := []string{strconv.FormatUint(uint64(index+1), 10)}
 		for _, header := range headers {
 			values = append(values, participantmap[header])
 		}

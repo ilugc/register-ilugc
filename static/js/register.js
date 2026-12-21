@@ -76,7 +76,13 @@ if (global.register !== null) {
             .then((body) => {
                 try {
                     resp = JSON.parse(body);
-                    redirectLink(resp.chksum);
+                    if (resp.chksum) {
+                        redirectLink(resp.chksum);
+                    } else {
+                        showMessage(
+                            "Already registered with this name, email and mobile. Your original link remains valid.",
+                        );
+                    }
                 } catch (err) {
                     showMessage(body);
                 }
