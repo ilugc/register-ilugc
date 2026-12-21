@@ -23,7 +23,7 @@ type Db struct {
 type MParticipant struct {
 	gorm.Model
 	Chksum string
-	Secret string `json:"-"`
+	Secret string
 	Participant
 }
 
@@ -105,8 +105,6 @@ func (self *Db) ParticipantWrite(participant *Participant) (string, error) {
 
 	if count > 0 {
 		affectedrows, err := records.
-			Select("*").
-			Omit("id", "created_at", "deleted_at").
 			Updates(ctx, MParticipant{
 				Chksum:      chksum,
 				Secret:      token,

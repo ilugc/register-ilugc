@@ -33,8 +33,8 @@ if (global.register !== null) {
         pmobile = document.getElementById("participant_mobile");
         if (
             pmobile.value.length < 10 ||
-            pmobile.value.length > 13 ||
-            /^[+0-9]+$/.test(pmobile.value) == false
+		pmobile.value.length > 13 ||
+		/^[+0-9]+$/.test(pmobile.value) == false
         ) {
             showMessage("invalid mobile number");
             return;
@@ -65,27 +65,19 @@ if (global.register !== null) {
                 place: pplace.value,
             }),
         })
-            .then(
-                (response) => {
-                    return response.text();
-                },
-                (err) => {
-                    showMessage(err.toString());
-                },
-            )
-            .then((body) => {
-                try {
-                    resp = JSON.parse(body);
-                    if (resp.chksum) {
-                        redirectLink(resp.chksum);
-                    } else {
-                        showMessage(
-                            "Already registered with this name, email and mobile. Your original link remains valid.",
-                        );
-                    }
-                } catch (err) {
-                    showMessage(body);
-                }
-            });
+        .then((response) => {
+            return response.text();
+        },
+        (err) => {
+	    showMessage(err.toString());
+        })
+        .then((body) => {
+            try {
+                resp = JSON.parse(body);
+                redirectLink(resp.chksum);
+            } catch (err) {
+                showMessage(body);
+            }
+        });
     });
 }

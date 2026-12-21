@@ -23,7 +23,6 @@ type Participant struct {
 	Mobile              string `json:"mobile"`
 	Org                 string `json:"org"`
 	Place               string `json:"place"`
-	QrCode              []byte `json:"qrcode"`
 }
 
 type ConfigDetails struct {
