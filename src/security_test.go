@@ -64,10 +64,13 @@ func TestParticipantCapabilityFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("update: %v", err)
 	}
-	if token2 != "" {
-		t.Fatalf("update returned token %q", token2)
+	if len(token2) != 32 || token2 == token {
+		t.Fatalf("update token = %q, want a fresh 32-char token", token2)
 	}
-	got, err := db.ParticipantRead(token, 0)
+	if _, err := db.ParticipantRead(token, 0); err == nil {
+		t.Fatal("old token still resolves after rotation")
+	}
+	got, err := db.ParticipantRead(token2, 0)
 	if err != nil {
 		t.Fatalf("read after update: %v", err)
 	}
@@ -84,10 +87,10 @@ func TestParticipantCapabilityFlow(t *testing.T) {
 	if err := db.ParticipantDelete("deadbeef"); err == nil {
 		t.Fatal("wrong token deleted")
 	}
-	if err := db.ParticipantDelete(token); err != nil {
+	if err := db.ParticipantDelete(token2); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-	if _, err := db.ParticipantRead(token, 0); err == nil {
+	if _, err := db.ParticipantRead(token2, 0); err == nil {
 		t.Fatal("deleted record still readable")
 	}
 }

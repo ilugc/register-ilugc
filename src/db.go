@@ -7,6 +7,7 @@ import (
 	"encoding/csv"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"hash/fnv"
 	"sort"
 	"strconv"
@@ -88,6 +89,12 @@ func (self *Db) ParticipantWrite(participant *Participant) (string, error) {
 		return "", err
 	}
 
+	token, err := GenerateSecret()
+	if err != nil {
+		G.logger.Println(err)
+		return "", err
+	}
+
 	ctx := context.Background()
 	records := gorm.G[MParticipant](self.Db).Where("chksum = ?", chksum)
 	count, err := records.Count(ctx, "")
@@ -95,43 +102,32 @@ func (self *Db) ParticipantWrite(participant *Participant) (string, error) {
 		G.logger.Println(err)
 		return "", err
 	}
+
 	if count > 0 {
-		existing, err := gorm.G[MParticipant](self.Db).Where("chksum = ?", chksum).First(ctx)
+		affectedrows, err := records.
+			Select("*").
+			Omit("id", "created_at", "deleted_at").
+			Updates(ctx, MParticipant{
+				Chksum:      chksum,
+				Secret:      token,
+				Participant: *participant,
+			})
 		if err != nil {
 			G.logger.Println(err)
 			return "", err
 		}
-		updates := map[string]any{
-			"name":                  participant.Name,
-			"email":                 participant.Email,
-			"mobile":                participant.Mobile,
-			"org":                   participant.Org,
-			"place":                 participant.Place,
-			"registered_time_micro": participant.RegisteredTimeMicro,
-			"registered_time":       participant.RegisteredTime,
-		}
-		token := ""
-		if existing.Secret == "" {
-			token, err = GenerateSecret()
-			if err != nil {
-				G.logger.Println(err)
-				return "", err
-			}
-			updates["secret"] = token
-		}
-		if err := self.Db.Model(&MParticipant{}).Where("chksum = ?", chksum).Updates(updates).Error; err != nil {
+		if int(count) != affectedrows {
+			err := fmt.Errorf("count(%d) is not equal to affected rows(%d)", count, affectedrows)
 			G.logger.Println(err)
 			return "", err
 		}
 		return token, nil
 	}
 
-	token, err := GenerateSecret()
-	if err != nil {
-		G.logger.Println(err)
-		return "", err
-	}
-	if err := gorm.G[MParticipant](self.Db).Create(ctx, &MParticipant{Chksum: chksum, Secret: token, Participant: *participant}); err != nil {
+	if err := gorm.G[MParticipant](self.Db).Create(
+		ctx,
+		&MParticipant{Chksum: chksum, Secret: token, Participant: *participant},
+	); err != nil {
 		G.logger.Println(err)
 		return "", err
 	}
