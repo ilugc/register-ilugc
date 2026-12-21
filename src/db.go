@@ -7,7 +7,6 @@ import (
 	"encoding/csv"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"hash/fnv"
 	"sort"
 	"strconv"
@@ -82,86 +81,94 @@ func GenerateSecret() (string, error) {
 	return hex.EncodeToString(secretbytes), nil
 }
 
-func (self *Db) ParticipantWrite(participant *Participant, openedtime int64) (string, string, bool, error) {
+func (self *Db) ParticipantWrite(participant *Participant) (string, error) {
 	chksum, err := self.ParticipantChksum(participant)
 	if err != nil {
 		G.logger.Println(err)
-		return "", "", false, err
+		return "", err
 	}
 
 	ctx := context.Background()
-	records := gorm.G[MParticipant](self.Db).Where("chksum = ? and registered_time_micro >= ? and secret <> ?", chksum, openedtime, "")
+	records := gorm.G[MParticipant](self.Db).Where("chksum = ?", chksum)
 	count, err := records.Count(ctx, "")
 	if err != nil {
 		G.logger.Println(err)
-		return "", "", false, err
+		return "", err
 	}
 	if count > 0 {
-		existing, err := gorm.G[MParticipant](self.Db).Where("chksum = ? and registered_time_micro >= ? and secret <> ?", chksum, openedtime, "").First(ctx)
+		existing, err := gorm.G[MParticipant](self.Db).Where("chksum = ?", chksum).First(ctx)
 		if err != nil {
 			G.logger.Println(err)
-			return "", "", false, err
+			return "", err
 		}
-		affectedrows, err := records.Updates(ctx, MParticipant{Chksum: chksum, Secret: existing.Secret, Participant: *participant})
-		if err != nil {
+		updates := map[string]any{
+			"name":                  participant.Name,
+			"email":                 participant.Email,
+			"mobile":                participant.Mobile,
+			"org":                   participant.Org,
+			"place":                 participant.Place,
+			"registered_time_micro": participant.RegisteredTimeMicro,
+			"registered_time":       participant.RegisteredTime,
+		}
+		token := ""
+		if existing.Secret == "" {
+			token, err = GenerateSecret()
+			if err != nil {
+				G.logger.Println(err)
+				return "", err
+			}
+			updates["secret"] = token
+		}
+		if err := self.Db.Model(&MParticipant{}).Where("chksum = ?", chksum).Updates(updates).Error; err != nil {
 			G.logger.Println(err)
-			return "", "", false, err
+			return "", err
 		}
-		if int(count) != affectedrows {
-			err := errors.New(fmt.Sprint("count(", count, ") is not equal to affected rows(", affectedrows, ")"))
-			G.logger.Println(err)
-			return "", "", false, err
-		}
-		// The update path preserves the secret server-side (so the
-		// participant's existing URL and QR keep working) but never
-		// returns it: anyone who can reproduce the name+email+mobile
-		// triple must not be handed the victim's capability.
-		return chksum, "", false, nil
+		return token, nil
 	}
 
-	secret, err := GenerateSecret()
+	token, err := GenerateSecret()
 	if err != nil {
 		G.logger.Println(err)
-		return "", "", false, err
+		return "", err
 	}
-	if err := gorm.G[MParticipant](self.Db).Create(ctx, &MParticipant{Chksum: chksum, Secret: secret, Participant: *participant}); err != nil {
+	if err := gorm.G[MParticipant](self.Db).Create(ctx, &MParticipant{Chksum: chksum, Secret: token, Participant: *participant}); err != nil {
 		G.logger.Println(err)
-		return "", "", false, err
+		return "", err
 	}
-	return chksum, secret, true, nil
+	return token, nil
 }
 
-func (self *Db) ParticipantRead(chksum string, openedtime int64) (*MParticipant, error) {
-	if len(chksum) <= 0 {
-		err := errors.New("Empty chksum")
+func (self *Db) ParticipantRead(token string, openedtime int64) (*Participant, error) {
+	if len(token) <= 0 {
+		err := errors.New("Empty token")
 		G.logger.Println(err)
 		return nil, err
 	}
 
 	ctx := context.Background()
-	mparticipant, err := gorm.G[MParticipant](self.Db).Where("chksum = ? and registered_time_micro >= ? and secret <> ?", chksum, openedtime, "").First(ctx)
+	mparticipant, err := gorm.G[MParticipant](self.Db).Where("secret = ? and registered_time_micro >= ?", token, openedtime).First(ctx)
 	if err != nil {
 		G.logger.Println(err)
 		return nil, err
 	}
-	return &mparticipant, nil
+	return &mparticipant.Participant, nil
 }
 
-func (self *Db) ParticipantDelete(chksum string, secret string) error {
-	if len(chksum) <= 0 || len(secret) <= 0 {
-		err := errors.New("Invalid secret")
+func (self *Db) ParticipantDelete(token string) error {
+	if len(token) <= 0 {
+		err := errors.New("Empty token")
 		G.logger.Println(err)
 		return err
 	}
 
 	ctx := context.Background()
-	affectedrows, err := gorm.G[MParticipant](self.Db).Where("chksum = ? and secret = ?", chksum, secret).Delete(ctx)
+	affectedrows, err := gorm.G[MParticipant](self.Db).Where("secret = ?", token).Delete(ctx)
 	if err != nil {
 		G.logger.Println(err)
 		return err
 	}
 	if affectedrows != 1 {
-		err := errors.New("Invalid secret")
+		err := errors.New("Invalid token")
 		G.logger.Println(err)
 		return err
 	}

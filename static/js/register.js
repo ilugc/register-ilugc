@@ -3,8 +3,8 @@ let global = {
     status: document.getElementById("status"),
 };
 
-let redirectLink = function (chksum, secret) {
-    link = "/participant/" + chksum + "/" + secret;
+let redirectLink = function (chksum) {
+    link = "/participant/" + chksum;
     location.assign(link);
 };
 
@@ -76,8 +76,8 @@ if (global.register !== null) {
             .then((body) => {
                 try {
                     resp = JSON.parse(body);
-                    if (resp.secret) {
-                        redirectLink(resp.chksum, resp.secret);
+                    if (resp.chksum) {
+                        redirectLink(resp.chksum);
                     } else {
                         showMessage(
                             "Already registered with this name, email and mobile. Your original link remains valid.",

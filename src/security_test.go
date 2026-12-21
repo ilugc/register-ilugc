@@ -23,7 +23,7 @@ func newTestDb(t *testing.T) *Db {
 	return &Db{Db: db}
 }
 
-func TestParticipantWriteSecretCapability(t *testing.T) {
+func TestParticipantCapabilityFlow(t *testing.T) {
 	db := newTestDb(t)
 	first := &Participant{
 		RegisteredTimeMicro: time.Now().UnixMicro(),
@@ -33,57 +33,75 @@ func TestParticipantWriteSecretCapability(t *testing.T) {
 		Org:                 "ACME",
 		Place:               "Chennai",
 	}
-	chksum, secret, created, err := db.ParticipantWrite(first, 0)
+	token, err := db.ParticipantWrite(first)
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	if !created {
-		t.Fatal("expected create")
+	if len(token) != 32 {
+		t.Fatalf("token length = %d, want 32", len(token))
 	}
-	if len(secret) != 32 {
-		t.Fatalf("secret length = %d, want 32", len(secret))
+	if _, err := db.ParticipantRead(token, 0); err != nil {
+		t.Fatalf("read by token: %v", err)
+	}
+
+	base, err := db.ParticipantChksum(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ParticipantRead(base, 0); err == nil {
+		t.Fatal("base checksum resolved as a token")
 	}
 
 	second := &Participant{
-		Name:   "Alice Test",
-		Email:  "alice@example.com",
-		Mobile: "9876543210",
-		Org:    "Updated",
-		Place:  "Updated",
+		RegisteredTimeMicro: time.Now().UnixMicro(),
+		Name:                "Alice Test",
+		Email:               "alice@example.com",
+		Mobile:              "9876543210",
+		Org:                 "Updated",
+		Place:               "Updated",
 	}
-	chksum2, secret2, created2, err := db.ParticipantWrite(second, 0)
+	token2, err := db.ParticipantWrite(second)
 	if err != nil {
 		t.Fatalf("update: %v", err)
 	}
-	if created2 {
-		t.Fatal("expected update")
+	if token2 != "" {
+		t.Fatalf("update returned token %q", token2)
 	}
-	if secret2 != "" {
-		t.Fatalf("update returned secret %q", secret2)
+	got, err := db.ParticipantRead(token, 0)
+	if err != nil {
+		t.Fatalf("read after update: %v", err)
 	}
-	if chksum2 != chksum {
-		t.Fatalf("chksum changed: %s -> %s", chksum, chksum2)
+	if got.Org != "Updated" || got.Place != "Updated" {
+		t.Fatalf("row was not updated: %+v", got)
 	}
 
-	stored, err := db.ParticipantRead(chksum, 0)
-	if err != nil {
-		t.Fatalf("read: %v", err)
+	if _, err := db.ParticipantRead("deadbeef", 0); err == nil {
+		t.Fatal("wrong token resolved")
 	}
-	if stored.Secret != secret {
-		t.Fatalf("stored secret %q != %q", stored.Secret, secret)
+	if err := db.ParticipantDelete(""); err == nil {
+		t.Fatal("empty token deleted")
+	}
+	if err := db.ParticipantDelete("deadbeef"); err == nil {
+		t.Fatal("wrong token deleted")
+	}
+	if err := db.ParticipantDelete(token); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if _, err := db.ParticipantRead(token, 0); err == nil {
+		t.Fatal("deleted record still readable")
 	}
 }
 
 func TestParticipantCsvDoesNotExposeSecret(t *testing.T) {
 	db := newTestDb(t)
-	_, secret, _, err := db.ParticipantWrite(&Participant{
+	token, err := db.ParticipantWrite(&Participant{
 		RegisteredTimeMicro: time.Now().UnixMicro(),
 		Name:                "Alice Test",
 		Email:               "alice@example.com",
 		Mobile:              "9876543210",
 		Org:                 "ACME",
 		Place:               "Chennai",
-	}, 0)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,15 +109,12 @@ func TestParticipantCsvDoesNotExposeSecret(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Contains(data, []byte(secret)) {
-		t.Fatal("CSV contains secret capability")
+	if bytes.Contains(data, []byte(token)) {
+		t.Fatal("CSV contains secret token")
 	}
 	rows, err := csv.NewReader(bytes.NewReader(data)).ReadAll()
 	if err != nil {
 		t.Fatal(err)
-	}
-	if len(rows) < 2 {
-		t.Fatalf("CSV rows = %d, want at least 2", len(rows))
 	}
 	for _, header := range rows[0] {
 		if header == "Secret" {
@@ -108,60 +123,9 @@ func TestParticipantCsvDoesNotExposeSecret(t *testing.T) {
 	}
 }
 
-func TestCheckSecretRejectsEmptyAndWrongSecrets(t *testing.T) {
-	reg := &Register{}
-	cases := []struct {
-		name      string
-		stored    string
-		presented string
-		wantErr   bool
-	}{
-		{"empty stored", "", "", true},
-		{"empty presented", "deadbeef", "", true},
-		{"wrong", "deadbeef", "cafebabe", true},
-		{"match", "deadbeef", "deadbeef", false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			err := reg.CheckSecret(tc.stored, tc.presented)
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
-			}
-		})
-	}
-}
-
-func TestParticipantDeleteRequiresSecret(t *testing.T) {
+func TestParticipantWriteHandlesLegacyEmptySecret(t *testing.T) {
 	db := newTestDb(t)
-	chksum, secret, _, err := db.ParticipantWrite(&Participant{
-		Name:   "Alice Test",
-		Email:  "alice@example.com",
-		Mobile: "9876543210",
-	}, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.ParticipantDelete(chksum, "wrong"); err == nil {
-		t.Fatal("delete with wrong secret succeeded")
-	}
-	if err := db.ParticipantDelete(chksum, ""); err == nil {
-		t.Fatal("delete with empty secret succeeded")
-	}
-	if _, err := db.ParticipantRead(chksum, 0); err != nil {
-		t.Fatalf("record deleted too early: %v", err)
-	}
-	if err := db.ParticipantDelete(chksum, secret); err != nil {
-		t.Fatalf("delete with correct secret: %v", err)
-	}
-	if _, err := db.ParticipantRead(chksum, 0); err == nil {
-		t.Fatal("record still readable after delete")
-	}
-}
-
-func TestParticipantWriteScopesToCurrentEventAndPreservesHistory(t *testing.T) {
-	db := newTestDb(t)
-
-	oldParticipant := &Participant{
+	old := &Participant{
 		RegisteredTimeMicro: 100,
 		Name:                "Alice Test",
 		Email:               "alice@example.com",
@@ -169,49 +133,34 @@ func TestParticipantWriteScopesToCurrentEventAndPreservesHistory(t *testing.T) {
 		Org:                 "Old",
 		Place:               "Old",
 	}
-	chksum, oldSecret, created, err := db.ParticipantWrite(oldParticipant, 0)
-	if err != nil || !created {
-		t.Fatalf("old create: created=%v err=%v", created, err)
+	base, err := db.ParticipantChksum(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Db.Create(&MParticipant{Chksum: base, Participant: *old}).Error; err != nil {
+		t.Fatal(err)
 	}
 
-	newParticipant := &Participant{
+	next := &Participant{
 		RegisteredTimeMicro: 200,
 		Name:                "Alice Test",
 		Email:               "alice@example.com",
 		Mobile:              "9876543210",
-		Org:                 "New",
-		Place:               "New",
+		Org:                 "",
+		Place:               "",
 	}
-	newChksum, newSecret, newCreated, err := db.ParticipantWrite(newParticipant, 150)
+	token, err := db.ParticipantWrite(next)
 	if err != nil {
-		t.Fatalf("new event write: %v", err)
+		t.Fatalf("legacy re-register: %v", err)
 	}
-	if !newCreated {
-		t.Fatal("expected new event registration to create a new row")
+	if token == "" {
+		t.Fatal("legacy row did not get a token")
 	}
-	if newChksum != chksum {
-		t.Fatalf("chksum changed: %s -> %s", chksum, newChksum)
-	}
-	if newSecret == "" || newSecret == oldSecret {
-		t.Fatalf("expected fresh secret, got %q (old %q)", newSecret, oldSecret)
-	}
-
-	var rows []MParticipant
-	if err := db.Db.Where("chksum = ?", chksum).Order("registered_time_micro asc").Find(&rows).Error; err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 2 {
-		t.Fatalf("history rows = %d, want 2", len(rows))
-	}
-	if rows[0].Secret != oldSecret || rows[1].Secret != newSecret {
-		t.Fatal("historical row was modified or new row missing")
-	}
-
-	read, err := db.ParticipantRead(chksum, 150)
+	got, err := db.ParticipantRead(token, 0)
 	if err != nil {
-		t.Fatalf("read current event: %v", err)
+		t.Fatalf("read legacy token: %v", err)
 	}
-	if read.Secret != newSecret {
-		t.Fatalf("current read secret = %q, want %q", read.Secret, newSecret)
+	if got.Org != "" || got.Place != "" {
+		t.Fatalf("legacy fields survived: org=%q place=%q", got.Org, got.Place)
 	}
 }

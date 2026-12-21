@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/gob"
 	"encoding/hex"
@@ -206,17 +205,6 @@ func (self *Register) GenAuthToken(fromtime string) (string, error) {
 	return hashstr, nil
 }
 
-func (self *Register) CheckSecret(storedSecret string, secret string) error {
-	if len(storedSecret) == 0 ||
-		len(secret) != len(storedSecret) ||
-		subtle.ConstantTimeCompare([]byte(storedSecret), []byte(secret)) != 1 {
-		err := errors.New("Invalid secret")
-		G.logger.Println(err)
-		return err
-	}
-	return nil
-}
-
 func (self *Register) Run() error {
 	defer self.Close()
 
@@ -288,21 +276,17 @@ func (self *Register) Run() error {
 			QrCode:              nil,
 		}
 
-		chksum, secret, created, err := self.Db.ParticipantWrite(participant, self.Config.OpenedTimeMicro)
+		token, err := self.Db.ParticipantWrite(participant)
 		if err != nil {
 			G.logger.Println(err)
 			http.Error(response, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if !created {
-			secret = ""
-		}
 
 		type RegisterResp struct {
 			Chksum string `json:"chksum"`
-			Secret string `json:"secret"`
 		}
-		respbody, err := json.Marshal(&RegisterResp{Chksum: chksum, Secret: secret})
+		respbody, err := json.Marshal(&RegisterResp{Chksum: token})
 		if err != nil {
 			G.logger.Println(err)
 			http.Error(response, err.Error(), http.StatusBadRequest)
@@ -312,22 +296,16 @@ func (self *Register) Run() error {
 		response.Write(respbody)
 	})
 
-	http.HandleFunc("/participant/{chksum}/{secret}/", func(response http.ResponseWriter, request *http.Request) {
-		chksum := request.PathValue("chksum")
-		secret := request.PathValue("secret")
-		record, err := self.Db.ParticipantRead(chksum, self.Config.OpenedTimeMicro)
+	http.HandleFunc("/participant/{chksum}/", func(response http.ResponseWriter, request *http.Request) {
+		token := request.PathValue("chksum")
+		participant, err := self.Db.ParticipantRead(token, self.Config.OpenedTimeMicro)
 		if err != nil {
 			G.logger.Println(err)
 			http.NotFound(response, request)
 			return
 		}
-		if err := self.CheckSecret(record.Secret, secret); err != nil {
-			G.logger.Println(err)
-			http.NotFound(response, request)
-			return
-		}
 
-		participantmap := StructToMap(&record.Participant, []string{"RegisteredTimeMicro"})
+		participantmap := StructToMap(participant, []string{"RegisteredTimeMicro"})
 		type ParticipantResp struct {
 			ParticipantMap map[string]string
 			ParticipantUrl string
@@ -335,9 +313,9 @@ func (self *Register) Run() error {
 			UnregisterUrl  string
 		}
 		participantresp := &ParticipantResp{ParticipantMap: participantmap,
-			ParticipantUrl: "/participant/" + chksum + "/" + secret,
-			QrCodeUrl:      "/qr/" + chksum + "/" + secret,
-			UnregisterUrl:  "/delete/" + chksum + "/" + secret}
+			ParticipantUrl: "/participant/" + token,
+			QrCodeUrl:      "/qr/" + token,
+			UnregisterUrl:  "/delete/" + token}
 		tmpl := template.Must(template.ParseFiles(self.Config.Static+"/participant.tmpl",
 			self.Config.Static+"/sourcecode.tmpl",
 			self.Config.Static+"/head.tmpl"))
@@ -348,10 +326,9 @@ func (self *Register) Run() error {
 		}
 	})
 
-	http.HandleFunc("/delete/{chksum}/{secret}/", func(response http.ResponseWriter, request *http.Request) {
-		chksum := request.PathValue("chksum")
-		secret := request.PathValue("secret")
-		err := self.Db.ParticipantDelete(chksum, secret)
+	http.HandleFunc("/delete/{chksum}/", func(response http.ResponseWriter, request *http.Request) {
+		token := request.PathValue("chksum")
+		err := self.Db.ParticipantDelete(token)
 		if err != nil {
 			G.logger.Println(err)
 			http.NotFound(response, request)
@@ -367,21 +344,14 @@ func (self *Register) Run() error {
 		}
 	})
 
-	http.HandleFunc("/qr/{chksum}/{secret}/", func(response http.ResponseWriter, request *http.Request) {
-		chksum := request.PathValue("chksum")
-		secret := request.PathValue("secret")
-		record, err := self.Db.ParticipantRead(chksum, self.Config.OpenedTimeMicro)
-		if err != nil {
+	http.HandleFunc("/qr/{chksum}/", func(response http.ResponseWriter, request *http.Request) {
+		token := request.PathValue("chksum")
+		if _, err := self.Db.ParticipantRead(token, self.Config.OpenedTimeMicro); err != nil {
 			G.logger.Println(err)
 			http.NotFound(response, request)
 			return
 		}
-		if err := self.CheckSecret(record.Secret, secret); err != nil {
-			G.logger.Println(err)
-			http.NotFound(response, request)
-			return
-		}
-		qrbuffer, err := self.Qr.Gen(self.Config.Domain + "/participant/" + chksum + "/" + secret)
+		qrbuffer, err := self.Qr.Gen(self.Config.Domain + "/participant/" + token)
 		if err != nil {
 			G.logger.Println(err)
 			http.Error(response, err.Error(), http.StatusBadRequest)
