@@ -273,7 +273,6 @@ func (self *Register) Run() error {
 			Mobile:              body["mobile"].(string),
 			Org:                 body["org"].(string),
 			Place:               body["place"].(string),
-			QrCode:              nil,
 		}
 
 		token, err := self.Db.ParticipantWrite(participant)
